@@ -1,0 +1,145 @@
+name: Build Firefox for Android (classic look)
+
+on:
+  schedule:
+    - cron: "17 5 * * *" # daily: build when Mozilla tags a new release
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Firefox tag to build, e.g. FIREFOX-ANDROID_162_0_RELEASE (empty = newest release)"
+        required: false
+      force:
+        description: "Rebuild even if a release for this tag already exists"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Keep only the latest workflow run
+        run: |
+          repo="${{ github.repository }}"
+          gh api "repos/$repo/actions/runs" --paginate --jq '.workflow_runs[].id' | while read -r id; do
+            [ "$id" = "${{ github.run_id }}" ] || gh api -X DELETE "repos/$repo/actions/runs/$id" >/dev/null || true
+          done
+
+      - name: Pick Firefox release
+        id: pick
+        run: |
+          tag="${{ inputs.tag }}"
+          [ -n "$tag" ] || tag=$(python3 scripts/latest-release-tag.py)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          if gh release view "$tag" >/dev/null 2>&1 && [ "${{ inputs.force }}" != "true" ]; then
+            echo "Release $tag already built, nothing to do."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Free disk space
+        if: steps.pick.outputs.skip != 'true'
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/local/lib/android \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift
+          # the app build needs more than the runner's 16 GB of RAM, add swap
+          sudo swapoff -a || true
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2
+          sudo mkswap /swapfile2 >/dev/null && sudo swapon /swapfile2
+          df -h /
+          free -h
+
+      - name: Get Firefox source
+        if: steps.pick.outputs.skip != 'true'
+        run: git clone --quiet --depth 1 --branch "${{ steps.pick.outputs.tag }}" https://github.com/mozilla-firefox/firefox ff
+
+      - name: Put the classic toolbar back
+        if: steps.pick.outputs.skip != 'true'
+        run: git -C ff apply --whitespace=nowarn "$GITHUB_WORKSPACE/patch/classic-toolbar.patch"
+
+      - name: Put the classic colors back
+        if: steps.pick.outputs.skip != 'true'
+        run: python3 patch/apply_classic_look.py ff
+
+      - name: Put the classic screens back
+        if: steps.pick.outputs.skip != 'true'
+        run: git -C ff apply --whitespace=nowarn "$GITHUB_WORKSPACE/patch/classic-ui.patch"
+
+      - name: Set up build tools
+        if: steps.pick.outputs.skip != 'true'
+        working-directory: ff
+        run: |
+          cat > mozconfig <<'EOF'
+          ac_add_options --enable-project=mobile/android
+          ac_add_options --target=aarch64-linux-android
+          ac_add_options --enable-artifact-builds
+          mk_add_options MOZ_OBJDIR=@TOPSRCDIR@/objdir
+          EOF
+          ./mach --no-interactive bootstrap --application-choice "GeckoView/Firefox for Android Artifact Mode"
+
+      - name: Build
+        if: steps.pick.outputs.skip != 'true'
+        working-directory: ff
+        run: |
+          export MOZCONFIG="$PWD/mozconfig"
+          ./mach build
+          export JAVA_HOME=$(ls -d ~/.mozbuild/jdk/jdk-* | sort -V | tail -1)
+          export ANDROID_HOME=~/.mozbuild/android-sdk-linux ANDROID_SDK_ROOT=~/.mozbuild/android-sdk-linux
+          # free the memory held by the daemons mach build left running
+          pkill -f GradleDaemon || true
+          pkill -f KotlinCompileDaemon || true
+          sleep 5
+          ver=$(echo "${{ steps.pick.outputs.tag }}" | sed -E 's/FIREFOX-ANDROID_//; s/_RELEASE//; s/_/./g')
+          cd mobile/android/fenix
+          ./gradlew --no-daemon --max-workers=2 \
+            -Dorg.gradle.jvmargs="-Xmx6g -XX:MaxMetaspaceSize=2g -XX:+UseParallelGC" \
+            -Pkotlin.compiler.execution.strategy=in-process \
+            -PversionName="$ver" \
+            :app:assembleRelease
+
+      - name: Sign
+        if: steps.pick.outputs.skip != 'true'
+        run: |
+          apk=$(find ff -path '*outputs/apk/*release*' -name '*arm64-v8a*.apk' | head -1)
+          [ -n "$apk" ] || { echo "No arm64 APK found"; find ff -name '*.apk'; exit 1; }
+          bt=$(ls -d ~/.mozbuild/android-sdk-linux/build-tools/* | sort -V | tail -1)
+          ver=$(echo "${{ steps.pick.outputs.tag }}" | sed -E 's/FIREFOX-ANDROID_//; s/_RELEASE//; s/_/./g')
+          out="firefox-classic-${ver}-arm64-v8a.apk"
+          "$bt/zipalign" -f -p 4 "$apk" aligned.apk
+          "$bt/apksigner" sign --key signing/release.pk8 --cert signing/release.x509.pem \
+            --out "$out" aligned.apk
+          "$bt/apksigner" verify "$out"
+          echo "APK=$out" >> "$GITHUB_ENV"
+          echo "VERSION=$ver" >> "$GITHUB_ENV"
+
+      - name: Publish release
+        if: steps.pick.outputs.skip != 'true'
+        run: |
+          tag="${{ steps.pick.outputs.tag }}"
+          gh release delete "$tag" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$tag" "$APK" --draft \
+            --title "Firefox $VERSION (classic look)" \
+            --notes "Firefox for Android $VERSION with the Firefox 147 look. arm64 only."
+
+      - name: Keep only the latest release
+        if: steps.pick.outputs.skip != 'true'
+        run: |
+          keep="${{ steps.pick.outputs.tag }}"
+          repo="${{ github.repository }}"
+          gh release list --repo "$repo" --limit 1000 --json tagName --jq '.[].tagName' | while read -r t; do
+            [ "$t" = "$keep" ] || gh release delete "$t" --repo "$repo" --yes --cleanup-tag
+          done
+          gh api "repos/$repo/tags" --paginate --jq '.[].name' | while read -r t; do
+            [ "$t" = "$keep" ] || gh api -X DELETE "repos/$repo/git/refs/tags/$t"
+          done
